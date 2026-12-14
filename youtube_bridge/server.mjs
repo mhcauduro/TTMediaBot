@@ -43,6 +43,45 @@ const PLAYER_REQUEST_TIMEOUT_MS = Number(process.env.YOUTUBE_BRIDGE_PLAYER_TIMEO
 // applies to the account path; the device path needs no token at all.
 const LOGGED_IN_TOKEN_ATTEMPTS = Number(process.env.YOUTUBE_BRIDGE_TOKEN_ATTEMPTS || 6);
 
+// When YouTube bot-flags the datacenter IP every client starts answering
+// LOGIN_REQUIRED / "Sign in to confirm you're not a bot". The account path then
+// mints a PO token per attempt for nothing (measured ~700 tokens in 15 minutes)
+// and the provider crashes under that load. Detect the block from the device
+// path (the only reliable IP-level signal) and fail fast with exponential
+// backoff until YouTube lets the IP through again.
+const BLOCK_BASE_BACKOFF_MS = Number(process.env.YOUTUBE_BRIDGE_BLOCK_BACKOFF_MS || 5 * 60 * 1000);
+const BLOCK_MAX_BACKOFF_MS = Number(process.env.YOUTUBE_BRIDGE_BLOCK_MAX_BACKOFF_MS || 60 * 60 * 1000);
+// Only the bot-check wording, not the generic `LOGIN_REQUIRED` used by
+// age-restricted or members-only videos: those must keep playing normally.
+const BLOCK_SIGNAL = /not a bot|unusual traffic/i;
+let youtubeBlock = { until: 0, backoffMs: 0, reason: '' };
+
+function isYouTubeBlocked() {
+  return Date.now() < youtubeBlock.until;
+}
+
+function noteYouTubeBlock(reason) {
+  const nextBackoff = youtubeBlock.backoffMs
+    ? Math.min(youtubeBlock.backoffMs * 2, BLOCK_MAX_BACKOFF_MS)
+    : BLOCK_BASE_BACKOFF_MS;
+  youtubeBlock = { until: Date.now() + nextBackoff, backoffMs: nextBackoff, reason };
+  console.warn(`[youtube-bridge] YouTube is blocking this IP (${reason}); backing off ${Math.round(nextBackoff / 1000)}s`);
+}
+
+function clearYouTubeBlock() {
+  if (youtubeBlock.backoffMs) console.log('[youtube-bridge] YouTube playback recovered; clearing IP backoff');
+  youtubeBlock = { until: 0, backoffMs: 0, reason: '' };
+}
+
+// Marked so the HTTP layer can log expected backoff rejections without a stack.
+function youTubeBlockError(detail = '') {
+  const waitSeconds = Math.ceil((youtubeBlock.until - Date.now()) / 1000);
+  const message = `YouTube is blocking this server IP (${youtubeBlock.reason || 'bot check'}); retry in ${waitSeconds}s`;
+  const error = new Error(detail ? `${message}; ${detail}` : message);
+  error.youtubeBlocked = true;
+  return error;
+}
+
 // YouTube.js 18 requires an evaluator to decipher player signatures/nsig.
 Platform.shim.eval = async (data) => new Function(data.output)();
 
@@ -536,6 +575,7 @@ function withPlayerDecipher(task) {
 //  * the per-range validation probes run concurrently.
 async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceFresh = false, preferAccount = false } = {}) {
   if (!cookieFile) throw new Error('no YouTube cookie file for this bot');
+  if (isYouTubeBlocked()) throw youTubeBlockError();
   const startedAt = performance.now();
 
   let sessionData = await getPlayerSessionData(cookieFile, videoId, { forceFresh });
@@ -559,7 +599,9 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     // mint fresh ones. Two stay queued so every retry starts with a token.
     const tokenQueue = [getPoToken(videoId).catch(() => undefined)];
     const refillTokens = () => {
-      while (tokenQueue.length < 2) {
+      // Never mint tokens while the IP is flagged: the player will reject them
+      // anyway and the provider is the process that dies under that load.
+      while (!isYouTubeBlocked() && tokenQueue.length < 2) {
         tokenQueue.push(getPoToken(videoId, { forceFresh: true }).catch(() => undefined));
       }
     };
@@ -656,6 +698,7 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
         if (winner.validatedLength) candidate.format.content_length = winner.validatedLength;
         candidate.format.url = winner.streamUrl;
         const details = mode === 'logged-in' ? ` pot_len=${(candidate.format.url.match(/[?&]pot=([^&]*)/) || [])[1]?.length || 0} round=${attempt}` : ` attempt=${attempt}`;
+        clearYouTubeBlock();
         console.log(`[youtube-bridge] resolved ${videoId} with client=${candidate.client.name} mode=${mode} itag=${candidate.format.itag}${details} elapsed_ms=${Math.round(performance.now() - startedAt)}`);
         return {
           info: playerInfo(candidate.playerJson, videoId),
@@ -679,13 +722,27 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     return null;
   };
 
-  const runDevicePath = async () => resolveCandidates(
-    await fetchCandidates(DEVICE_CLIENTS),
-    { mode: 'device', maxAttempts: 2, refetchKeys: DEVICE_CLIENTS }
-  );
+  const runDevicePath = async () => {
+    const failuresBefore = failures.length;
+    const candidates = await fetchCandidates(DEVICE_CLIENTS);
+    const deviceFailures = failures.slice(failuresBefore).join(' | ');
+    if (!candidates.length && BLOCK_SIGNAL.test(deviceFailures)) {
+      // Device clients ignore account state, so a login wall here means the
+      // whole IP is flagged, not just this bot's session.
+      noteYouTubeBlock(deviceFailures.slice(0, 200));
+      return null;
+    }
+    return resolveCandidates(
+      candidates,
+      { mode: 'device', maxAttempts: 2, refetchKeys: DEVICE_CLIENTS }
+    );
+  };
 
   const runAccountPath = async () => {
     if (!sessionData?.loggedIn) return null;
+    // The device path may have just detected the IP block; minting PO tokens
+    // now only hammers the provider for URLs that will be rejected.
+    if (isYouTubeBlocked()) return null;
     startTokenPipeline();
     let candidates = await fetchCandidates(LOGGED_IN_CLIENTS);
     if (!candidates.length && /LOGIN_REQUIRED|UNPLAYABLE/i.test(failures.join(' '))) {
@@ -707,6 +764,7 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     if (result) return result;
   }
 
+  if (isYouTubeBlocked()) throw youTubeBlockError(failures.join(' | '));
   if (!sessionData?.loggedIn) {
     throw new Error(`Unable to resolve ${videoId} with the cookies alone; ${failures.join(' | ')}`);
   }
@@ -824,7 +882,7 @@ async function getInfo(body) {
 
   const context = await getSession(body.cookie_file);
   const client = body.client === 'YTMUSIC' ? 'YTMUSIC' : 'MWEB';
-  const poToken = await getPoToken(videoId);
+  const poToken = isYouTubeBlocked() ? undefined : await getPoToken(videoId);
   const info = await getPlayableInfo(context.session, videoId, client, poToken);
   return {
     ...infoPayload(info, videoId),
@@ -1448,7 +1506,13 @@ async function handleStreamRequest(req, res, id) {
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && req.url === '/health') {
-      return json(res, 200, { ok: true, version: '2' });
+      return json(res, 200, {
+        ok: true,
+        version: '2',
+        blocked: isYouTubeBlocked(),
+        blocked_reason: youtubeBlock.reason || '',
+        blocked_until_ms: youtubeBlock.until || 0
+      });
     }
     const streamMatch = (req.method === 'GET' || req.method === 'HEAD')
       ? /^\/stream\/([A-Za-z0-9]+)$/.exec(req.url || '')
@@ -1493,7 +1557,8 @@ const server = http.createServer(async (req, res) => {
     }
     return json(res, 404, { error: 'Not found' });
   } catch (error) {
-    console.error('[youtube-bridge]', error);
+    if (error?.youtubeBlocked) console.warn(`[youtube-bridge] ${error.message}`);
+    else console.error('[youtube-bridge]', error);
     return json(res, 500, { error: error?.message || String(error) });
   }
 });

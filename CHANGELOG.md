@@ -4,6 +4,13 @@ All notable updates to this fork are documented here, in reverse chronological o
 
 ---
 
+## 🔧 Unreleased — IP Block Detection and Process Supervision
+
+- Detected YouTube's IP-level bot wall (`Sign in to confirm you're not a bot` on the device client) from the bridge and stopped the account path from minting PO tokens for URLs that were going to be rejected; the observed ~700 token requests in 15 minutes were overloading and crashing the PO-token provider.
+- Added exponential backoff (5 minutes, doubling up to 1 hour) per bridge process, a fast `500` with a readable reason while the IP is flagged, and an automatic reset as soon as playback succeeds again. `/health` now reports `blocked`, `blocked_reason`, and `blocked_until_ms`.
+- Matched only the bot-check wording, so age-restricted or members-only videos that also answer `LOGIN_REQUIRED` keep playing normally.
+- Made `youtube_services.sh` supervise both Node.js processes: a crashed provider or bridge now restarts on its own (with backoff for repeated crashes) instead of taking the whole `ttmediabot-youtube` container, and every bot's playback, down with it.
+
 ## 🔧 Unreleased — Native YouTube Player API Resolver
 
 - Replaced the `yt-dlp` subprocess in the YouTube bridge with a direct call to `/youtubei/v1/player`, using the `VISIONOS` client, a clean client-only context, and the `X-Goog-Visitor-Id` header read from the YouTube homepage config.
