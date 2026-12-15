@@ -154,6 +154,29 @@ export const PLAYER_CLIENTS = {
     sendCookies: true,
     sendAuth: false,
     needsPoToken: false
+  },
+  // Second device client, used only when VISIONOS refuses the video. Recent
+  // uploads (Topic/music channels in particular) come back `UNPLAYABLE` on
+  // visionOS/ANDROID_VR for days, while IOS still hands out direct googlevideo
+  // URLs with no cipher and no PO token. Measured on a 5-day-old upload where
+  // VISIONOS said "This video is not available" and IOS answered OK with
+  // itags 139/140/249/250/251.
+  ios: {
+    name: 'IOS',
+    clientId: '5',
+    version: '20.10.4',
+    userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    context: {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82'
+    },
+    sendCookies: true,
+    sendAuth: false,
+    needsPoToken: false
   }
 };
 
@@ -163,6 +186,10 @@ export const LOGGED_IN_CLIENTS = ['mweb', 'web_creator'];
 
 // Cookie-only device clients, tried before the account path.
 export const DEVICE_CLIENTS = ['visionos'];
+
+// Device clients tried only after the primary one refuses the video, so the
+// common case stays a single player request.
+export const DEVICE_FALLBACK_CLIENTS = ['ios'];
 
 export function extractVisitorData(html) {
   const match = /"VISITOR_DATA"\s*:\s*"([^"]+)"/.exec(String(html || ''));

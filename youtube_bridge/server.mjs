@@ -9,6 +9,7 @@ import { ClientType, Innertube, UniversalCache, Platform } from 'youtubei.js';
 import { ExpiringLruCache } from './cache.mjs';
 import {
   DEVICE_CLIENTS,
+  DEVICE_FALLBACK_CLIENTS,
   LOGGED_IN_CLIENTS,
   PLAYER_CLIENTS,
   appendPoToken,
@@ -42,6 +43,11 @@ const PLAYER_REQUEST_TIMEOUT_MS = Number(process.env.YOUTUBE_BRIDGE_PLAYER_TIMEO
 // detected by the range validation, so mint a fresh one and retry. This only
 // applies to the account path; the device path needs no token at all.
 const LOGGED_IN_TOKEN_ATTEMPTS = Number(process.env.YOUTUBE_BRIDGE_TOKEN_ATTEMPTS || 6);
+// A PO token request that never answers must not hang the resolve; a token
+// fetch that comes back empty twice in a row means the provider is down, so
+// stop asking instead of spinning forever.
+const POT_REQUEST_TIMEOUT_MS = Number(process.env.YOUTUBE_BRIDGE_POT_TIMEOUT_MS || 15000);
+const TOKEN_FETCH_MISSES = Number(process.env.YOUTUBE_BRIDGE_TOKEN_MISSES || 2);
 
 // When YouTube bot-flags the datacenter IP every client starts answering
 // LOGIN_REQUIRED / "Sign in to confirm you're not a bot". The account path then
@@ -338,7 +344,10 @@ async function getPoToken(contentBinding, { forceFresh = false, innertubeContext
         content_binding: contentBinding,
         ...(forceFresh ? { bypass_cache: true } : {}),
         ...(innertubeContext ? { innertube_context: innertubeContext } : {})
-      })
+      }),
+      // The provider can wedge while it solves a challenge; without this the
+      // call (and therefore the whole resolve) waits forever.
+      signal: AbortSignal.timeout(POT_REQUEST_TIMEOUT_MS)
     });
     if (!response.ok) {
       const body = await response.text();
@@ -556,7 +565,10 @@ function withPlayerDecipher(task) {
 //    jar, direct googlevideo URLs, no decipher and no PO token. It answers every
 //    regular video measured (music videos, 16K/HDR clips, long uploads) and does
 //    not need SAPISIDHASH, so it also works when the account session is stale.
-// 2. Account path (MWEB + WEB_CREATOR): used when the device client refuses the
+// 1b. Second device client (IOS), only when VISIONOS refuses the video: very
+//    recent uploads come back `UNPLAYABLE` on visionOS while IOS still serves
+//    direct URLs, so this answers them without the token machinery.
+// 2. Account path (MWEB + WEB_CREATOR): used when both device clients refuse the
 //    video. Those requests carry the cookies plus the SAPISIDHASH authorization,
 //    and their ciphered URLs need a GVS PO token bound to the video id.
 //
@@ -607,11 +619,18 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     };
     takeToken = async () => {
       refillTokens();
+      let misses = 0;
       while (tokenQueue.length) {
-        const pending = tokenQueue.shift();
-        refillTokens();
-        const token = await pending;
-        if (token) return token;
+        const token = await tokenQueue.shift();
+        if (token) {
+          refillTokens();
+          return token;
+        }
+        // The provider answered without a token (down, timing out or rejected
+        // the challenge). Refilling here would loop forever, so give up after a
+        // couple of tries and let the candidate fail normally.
+        misses += 1;
+        if (misses >= TOKEN_FETCH_MISSES || isYouTubeBlocked()) return '';
       }
       return '';
     };
@@ -738,6 +757,19 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     );
   };
 
+  // Recent uploads are often `UNPLAYABLE` on the primary device client while
+  // another device client still serves direct URLs, so try that one before
+  // spending PO tokens on the account path.
+  const runDeviceFallbackPath = async () => {
+    if (isYouTubeBlocked()) return null;
+    const candidates = await fetchCandidates(DEVICE_FALLBACK_CLIENTS);
+    if (!candidates.length) return null;
+    return resolveCandidates(
+      candidates,
+      { mode: 'device-fallback', maxAttempts: 2, refetchKeys: DEVICE_FALLBACK_CLIENTS }
+    );
+  };
+
   const runAccountPath = async () => {
     if (!sessionData?.loggedIn) return null;
     // The device path may have just detected the IP block; minting PO tokens
@@ -756,9 +788,14 @@ async function resolvePlayback(videoId, formatOptions, { cookieFile = '', forceF
     });
   };
 
-  // Audio/streaming: cookie-only device path first, account path on failure.
-  // Video downloads: account first (better ladder), device as the safety net.
-  const paths = preferAccount ? [runAccountPath, runDevicePath] : [runDevicePath, runAccountPath];
+  // Audio/streaming: cookie-only device clients first (primary, then the
+  // fallback device client), account path only when both refuse the video.
+  // Video downloads: account first (better ladder), device clients as the
+  // safety net.
+  const devicePaths = [runDevicePath, runDeviceFallbackPath];
+  const paths = preferAccount
+    ? [runAccountPath, ...devicePaths]
+    : [...devicePaths, runAccountPath];
   for (const run of paths) {
     const result = await run();
     if (result) return result;

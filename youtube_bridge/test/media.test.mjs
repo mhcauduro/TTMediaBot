@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import {
   DEVICE_CLIENTS,
+  DEVICE_FALLBACK_CLIENTS,
   LOGGED_IN_CLIENTS,
   PLAYER_CLIENTS,
   appendPoToken,
@@ -387,9 +388,14 @@ test('uses the cookie-only device client first and MWEB/WEB_CREATOR for the acco
   // The device client still carries the cookies, but YouTube rejects
   // SAPISIDHASH on it and its URLs need no PO token.
   assert.deepEqual(DEVICE_CLIENTS, ['visionos']);
-  const device = PLAYER_CLIENTS.visionos;
-  assert.equal(device.sendCookies, true);
-  assert.equal(device.sendAuth, false);
-  assert.equal(device.needsPoToken, false);
-  assert.deepEqual(Object.keys(PLAYER_CLIENTS).sort(), ['mweb', 'visionos', 'web_creator']);
+  assert.deepEqual(DEVICE_FALLBACK_CLIENTS, ['ios']);
+  for (const key of [...DEVICE_CLIENTS, ...DEVICE_FALLBACK_CLIENTS]) {
+    const device = PLAYER_CLIENTS[key];
+    assert.equal(device.sendCookies, true);
+    assert.equal(device.sendAuth, false);
+    assert.equal(device.needsPoToken, false);
+    assert.ok(device.userAgent);
+    assert.ok(device.context.clientName);
+  }
+  assert.deepEqual(Object.keys(PLAYER_CLIENTS).sort(), ['ios', 'mweb', 'visionos', 'web_creator']);
 });

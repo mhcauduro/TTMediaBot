@@ -4,6 +4,12 @@ All notable updates to this fork are documented here, in reverse chronological o
 
 ---
 
+## 🔧 Unreleased — Resolve Hang Fix and Device Fallback Client
+
+- Fixed a resolve hang: when the PO-token provider was down or wedged, `takeToken()` refilled its queue on every failed attempt and looped forever (~208k provider requests in 9 minutes, and the resolve never returned). Token fetches are now bounded to two misses per attempt and capped by a 15 s timeout, so a dead provider fails the candidate instead of freezing the bot.
+- Added an `IOS` device client, tried only when `VISIONOS` refuses the video. Recent uploads come back `UNPLAYABLE` on visionOS/ANDROID_VR while IOS still serves direct googlevideo URLs, so those no longer fall straight into the PO-token path.
+- Kept the strict range validation: IOS URLs that only answer the first bytes (403 past 1 MiB) are rejected, so a video cannot start and then stall mid-song.
+
 ## 🔧 Unreleased — IP Block Detection and Process Supervision
 
 - Detected YouTube's IP-level bot wall (`Sign in to confirm you're not a bot` on the device client) from the bridge and stopped the account path from minting PO tokens for URLs that were going to be rejected; the observed ~700 token requests in 15 minutes were overloading and crashing the PO-token provider.
